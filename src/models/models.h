@@ -3303,6 +3303,20 @@ struct llama_model_gigachat4 : public llama_model_base {
         // the Hadamard matrices of the quantized indexer cache by layer, fetched once per graph
         std::vector<ggml_tensor *> k_rot_idx;
 
+        // rs_replay variant: the pending k cache is sized per num_k_heads, the op gets the
+        // num_v_heads (interleave-repeated) q/k
+        ggml_tensor * build_recurrent_attn_replay_gdn(
+             llm_graph_input_rs * inp,
+                    ggml_tensor * ssm_states_all,
+                    ggml_tensor * k_group,
+                    ggml_tensor * q,
+                    ggml_tensor * k,
+                    ggml_tensor * v,
+                    ggml_tensor * g,
+                    ggml_tensor * b,
+                    ggml_tensor * s,
+                            int   il);
+
         ggml_tensor * build_indexer_mask(
          llm_graph_input_attn_k * inp_attn,
                     ggml_tensor * cur,

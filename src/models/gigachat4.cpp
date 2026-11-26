@@ -657,8 +657,13 @@ ggml_tensor * llama_model_gigachat4::graph::build_layer_attn_linear(
     q = build_gdn_l2_norm(ctx0, q, eps_norm);
     k = build_gdn_l2_norm(ctx0, k, eps_norm);
 
-    // if head keys and value keys are different, repeat to force tensors into matching shapes
-    // TODO: avoid repeats for fused GDN, needs broadcast configuration for GDN op [TAG_GGML_GDN_BCAST]
+    // keep the num_k_heads versions for the rs_replay pending-input cache (sized per group)
+    ggml_tensor * q_group = q;
+    ggml_tensor * k_group = k;
+
+    // if head keys and value keys are different, repeat to force tensors into matching shapes.
+    // the HF GDN weights pair v head h with k head h/2 (interleaved), while the GDN op's built-in
+    // broadcast is tiled (h % H_k) [TAG_GGML_GDN_BCAST], so q/k must be pre-repeated for the op
     if (num_k_heads != num_v_heads) {
         GGML_ASSERT(num_v_heads % num_k_heads == 0);
         const int64_t repeat_factor = num_v_heads / num_k_heads;
@@ -682,7 +687,13 @@ ggml_tensor * llama_model_gigachat4::graph::build_layer_attn_linear(
     cb(k, "linear_attn_k", il);
     cb(v, "linear_attn_v", il);
 
-    ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q, k, v, gate, beta, state, il);
+    ggml_tensor * output;
+    if (cparams.rs_replay) {
+        // the pending-input cache is sized per num_k_heads, the op needs the num_v_heads versions
+        output = build_recurrent_attn_replay_gdn(inp, ssm_states_all, k_group, q, k, v, gate, beta, state, il);
+    } else {
+        output = build_recurrent_attn(inp, ssm_states_all, q, k, v, gate, beta, state, il);
+    }
 
     z = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
     output = build_norm(output, model.layers[il].ssm_norm, nullptr, LLM_NORM_RMS, il);
@@ -695,6 +706,109 @@ ggml_tensor * llama_model_gigachat4::graph::build_layer_attn_linear(
     cur = ggml_reshape_2d(ctx0, cur, hparams.n_embd, n_seq_tokens * n_seqs);
 
     return cur;
+}
+
+// like llm_build_delta_net_base::build_recurrent_attn_replay, but the GDN op gets the num_v_heads
+// (interleave-repeated) q/k while the pending-input cache stays sized per num_k_heads: the pend_k
+// rows gathered from the cache are repeated before the op, and the cache is written with k_group
+ggml_tensor * llama_model_gigachat4::graph::build_recurrent_attn_replay_gdn(
+        llm_graph_input_rs * inp,
+        ggml_tensor *        ssm_states_all,
+        ggml_tensor *        k_group,
+        ggml_tensor *        q,
+        ggml_tensor *        k,
+        ggml_tensor *        v,
+        ggml_tensor *        g,
+        ggml_tensor *        b,
+        ggml_tensor *        s,
+        int                  il) {
+    GGML_ASSERT(cparams.n_rs_seq > 0);
+
+    const auto * mctx_cur = inp->mctx;
+
+    const auto kv_head = mctx_cur->get_head();
+
+    const int64_t n_pend       = cparams.n_rs_seq + 1;
+    const int64_t n_seqs       = ubatch.n_seqs;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+
+    const int64_t S_k = k->ne[0];
+    const int64_t H_k = k->ne[1]; // num_v_heads
+    const int64_t S_v = v->ne[0];
+    const int64_t H_v = v->ne[1];
+    const int64_t g0  = g->ne[0];
+
+    const size_t row_size = ggml_row_size(ssm_states_all->type, hparams.n_embd_s());
+
+    ggml_tensor * spk  = mctx_cur->get_spk_l(il);
+    ggml_tensor * spv  = mctx_cur->get_spv_l(il);
+    ggml_tensor * spgb = mctx_cur->get_spgb_l(il);
+
+    // the pending k cache holds the pre-repeat rows: [S_k, H_kc, n_pend] per cell
+    const int64_t H_kc = spk->ne[0] / (S_k * n_pend);
+    GGML_ASSERT(H_kc * S_k * n_pend == spk->ne[0]);
+    GGML_ASSERT(H_v % H_kc == 0);
+    const int64_t rep_k = H_v / H_kc;
+
+    ggml_tensor * ck  = ggml_reshape_4d(ctx0, spk,  S_k, H_kc, n_pend, spk->ne[1]);
+    ggml_tensor * cv  = ggml_reshape_4d(ctx0, spv,  S_v, H_v,   n_pend, spv->ne[1]);
+    ggml_tensor * cgb = ggml_reshape_4d(ctx0, spgb, g0,  H_v, 2*n_pend, spgb->ne[1]);
+
+    const auto gather = [&](ggml_tensor * rows, ggml_tensor * c) {
+        return ggml_reshape_4d(ctx0, build_rs(inp, rows, rows->ne[0], n_seqs), c->ne[0], c->ne[1], c->ne[2], n_seqs);
+    };
+
+    ggml_tensor * pk  = gather(spk,  ck);
+    ggml_tensor * pv  = gather(spv,  cv);
+    ggml_tensor * pgb = gather(spgb, cgb);
+
+    // repeat the gathered group-head rows into the interleaved v-head layout the op expects
+    {
+        ggml_tensor * pk_r = ggml_reshape_4d(ctx0, pk,  S_k, 1,   H_kc, n_pend * n_seqs);
+        pk_r = ggml_repeat_4d(ctx0, pk_r,  S_k, rep_k, H_kc, n_pend * n_seqs);
+        pk  = ggml_reshape_4d(ctx0, pk_r,  S_k, H_v, n_pend, n_seqs);
+    }
+
+    // keep: replay the pending tokens on top of the committed state, drop: replay the whole state
+    const bool keep = n_seq_tokens >= 2 && n_seq_tokens <= (int64_t) cparams.n_rs_seq + 1;
+
+    ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
+
+    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+    const auto store_inputs = [&]() {
+        const int64_t n_st = std::min(n_seq_tokens, n_pend);
+
+        const auto store = [&](ggml_tensor * x, ggml_tensor * c, int64_t t0) {
+            ggml_tensor * x_st = ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], n_st, n_seqs, x->nb[1], x->nb[2], x->nb[3], 0);
+            ggml_tensor * dst  = ggml_view_4d(ctx0, c, x->ne[0], x->ne[1], n_st, n_seqs, c->nb[1], c->nb[2], c->nb[3],
+                    kv_head*c->nb[3] + t0*c->nb[2]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, x_st, dst));
+        };
+
+        store(k_group, ck, 0);
+        store(v,       cv, 0);
+        store(g,      cgb, 0);
+        store(b,      cgb, n_pend);
+    };
+
+    // the gdn op replays the kept pending tokens, then runs the new tokens
+    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+
+    ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
+            ggml_row_size(result->type, S_v),
+            ggml_row_size(result->type, S_v*H_v),
+            ggml_row_size(result->type, S_v*H_v*n_seq_tokens), 0);
+    cb(output, "attn_output", il);
+
+    // keep: the state after the replay, else the final state
+    ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
+            ggml_row_size(result->type, hparams.n_embd_s()),
+            ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+
+    store_inputs();
+
+    return output;
 }
 
 ggml_tensor * llama_model_gigachat4::graph::build_layer_attn_mla(
