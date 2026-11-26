@@ -872,33 +872,15 @@ ggml_tensor * llama_model_gigachat4::graph::build_indexer_mask(
     iw = ggml_view_4d(ctx0, iw, n_idx_head, n_tokens/n_stream, 1, n_stream,
             iw->nb[1], iw->nb[2]/n_stream, iw->nb[2]/n_stream, 0);
 
-    // the fused indexer takes an F16 mask, the plain ops add it to F32 scores; one cast serves every sparse layer
+    // the fused indexer takes an F16 mask; one cast serves every sparse layer
     if (kq_mask_lid == nullptr) {
         kq_mask_lid = inp_attn->self_attn_mask.raw;
-        const ggml_type type_mask = cparams.fused_lid ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        if (kq_mask_lid->type != type_mask) {
-            kq_mask_lid = ggml_cast(ctx0, kq_mask_lid, type_mask);
+        if (kq_mask_lid->type != GGML_TYPE_F16) {
+            kq_mask_lid = ggml_cast(ctx0, kq_mask_lid, GGML_TYPE_F16);
         }
     }
 
-    ggml_tensor * score;
-    if (cparams.fused_lid) {
-        score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
-        res->add_fused_node({LLM_FUSED_OP_LIGHTNING_INDEXER, score, il});
-    } else {
-        ggml_tensor * q_p = ggml_permute(ctx0, iq, 0, 2, 1, 3); // [n_idx_dim, n_tokens, n_idx_head]
-        ggml_tensor * k_p = ggml_permute(ctx0, ik, 0, 2, 1, 3); // [n_idx_dim, n_kv, 1]
-
-        ggml_tensor * kq = ggml_mul_mat(ctx0, k_p, q_p);        // [n_kv, n_tokens, n_idx_head]
-        kq = ggml_cont(ctx0, ggml_permute(ctx0, kq, 2, 1, 0, 3)); // [n_idx_head, n_tokens, n_kv]
-
-        score = ggml_relu(ctx0, kq);
-        score = ggml_mul(ctx0, score, iw);
-        score = ggml_sum_rows(ctx0, score);                      // [1, n_tokens, n_kv]
-        score = ggml_cont(ctx0, ggml_permute(ctx0, score, 2, 1, 0, 3)); // [n_kv, n_tokens, 1]
-
-        score = ggml_add(ctx0, score, kq_mask_lid);
-    }
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
     cb(score, "indexer_score", il);
 
     const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
@@ -935,12 +917,7 @@ ggml_tensor * llama_model_gigachat4::graph::build_layer_ffn(ggml_tensor * cur, i
             hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             static_cast<llama_expert_gating_func_type>(hparams.expert_gating_func),
-            il,
-            nullptr,
-            layer.ffn_gate_up_exps,
-            layer.ffn_up_exps_s,
-            layer.ffn_gate_exps_s,
-            layer.ffn_down_exps_s);
+            il);
     cb(moe_out, "ffn_moe_out", il);
 
     // FFN shared expert
