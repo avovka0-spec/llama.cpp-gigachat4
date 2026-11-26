@@ -1019,7 +1019,7 @@ ggml_tensor * llama_model_gigachat4::graph::build_layer_ffn(ggml_tensor * cur, i
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
     }
 
-    // MoE branch
+    // MoE branch; fused GGUFs carry ffn_gate_up_exps (up/gate left null), split ones the reverse
     ggml_tensor * moe_out = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             layer.ffn_up_exps,
@@ -1031,7 +1031,9 @@ ggml_tensor * llama_model_gigachat4::graph::build_layer_ffn(ggml_tensor * cur, i
             hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             static_cast<llama_expert_gating_func_type>(hparams.expert_gating_func),
-            il);
+            il,
+            nullptr,
+            layer.ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
 
     // FFN shared expert
