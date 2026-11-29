@@ -50,10 +50,16 @@ jobs:
           robocopy "${env:CUDA_PATH}\bin\x64" $dst cudart64_*.dll cublas64_*.dll cublasLt64_*.dll
           7z a cudart-win-x64.zip $dst\*
 
-      - name: Upload artifacts
+      - name: Upload CUDA backend
         uses: actions/upload-artifact@v7
         with:
-          path: |
-            ggml-cuda-win-x64-sm86.zip
-            cudart-win-x64.zip
+          name: ggml-cuda-win-x64-sm86
+          path: ggml-cuda-win-x64-sm86.zip
+          archive: false
+
+      - name: Upload CUDA runtime
+        uses: actions/upload-artifact@v7
+        with:
+          name: cudart-win-x64
+          path: cudart-win-x64.zip
           archive: false
